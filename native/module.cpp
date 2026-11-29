@@ -1,5 +1,6 @@
 #include <sys/types.h>
 #include "zygisk.hpp"
+#include "carrier_table.hpp"
 #include "config.hpp"
 #include "art_symbols.hpp"
 #include "hook_dex.hpp"
@@ -13,14 +14,38 @@
 #include <unistd.h>
 #include <array>
 #include <string>
+#include <string_view>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SoraXHook", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "SoraXHook", __VA_ARGS__)
 
 namespace {
 using namespace soraxhook;
-struct Reply { char country[2] = {'u', 's'}; unsigned char status = 0; };
-static_assert(sizeof(Reply) == 3);
+
+struct CarrierValues {
+    std::string code;
+    std::string name;
+    bool available = false;
+};
+
+// Explicit carrier_* settings override the country table for both network and
+// SIM getters. Otherwise each side gets a representative carrier for its country.
+CarrierValues ResolveCarrier(const Config& config, std::string_view country) {
+    CarrierValues values;
+    if (!config.carrier_mcc.empty()) {
+        values.code = config.carrier_mcc + config.carrier_mnc;
+        values.name = config.carrier_name.empty() ? "Mobile" : config.carrier_name;
+        values.available = true;
+        return values;
+    }
+    if (const auto profile = FindCarrier(country)) {
+        values.code.assign(profile->mcc);
+        values.code += profile->mnc;
+        values.name.assign(profile->name);
+        values.available = true;
+    }
+    return values;
+}
 
 bool Transfer(int fd, void* buffer, size_t length, bool sending) {
     auto* p = static_cast<char*>(buffer);
@@ -45,14 +70,14 @@ void Companion(int socket) {
         kConfigPath,
         "/storage/emulated/0/Documents/MinamotoDev/SoraXHook/config.yaml",
         "/data/media/0/Documents/MinamotoDev/SoraXHook/config.yaml"};
-    Reply reply;
+    std::string content;
+    unsigned char header[3] = {0, 0, 0};
     int fd = -1;
     for (const char* path : paths) {
         fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd >= 0) break;
     }
     if (fd >= 0) {
-        std::string content;
         std::array<char, 1024> buffer{};
         bool read_error = false;
         while (content.size() <= kMaxConfigBytes) {
@@ -63,16 +88,43 @@ void Companion(int socket) {
             content.append(buffer.data(), static_cast<size_t>(n));
         }
         close(fd);
-        const Config config = ParseConfig(content);
-        if (config.valid && !read_error) {
-            reply.country[0] = config.country[0];
-            reply.country[1] = config.country[1];
-            reply.status = 1;
+        // status 0: no file, 1: content follows, 2: unreadable or oversized.
+        if (!read_error && content.size() <= kMaxConfigBytes) {
+            header[0] = 1;
+            header[1] = static_cast<unsigned char>(content.size() & 0xff);
+            header[2] = static_cast<unsigned char>(content.size() >> 8);
         } else {
-            reply.status = 2;
+            header[0] = 2;
         }
     }
-    Transfer(socket, &reply, sizeof(reply), true);
+    if (!Transfer(socket, header, sizeof(header), true)) return;
+    if (header[0] == 1 && !content.empty()) {
+        Transfer(socket, content.data(), content.size(), true);
+    }
+}
+
+bool LoadConfig(int socket, Config& config) {
+    unsigned char header[3];
+    if (!Transfer(socket, header, sizeof(header), false)) {
+        LOGE("Configuration IPC failed; using default us");
+        return false;
+    }
+    const unsigned status = header[0];
+    const size_t length = static_cast<size_t>(header[1]) | (static_cast<size_t>(header[2]) << 8);
+    if (status == 0) { LOGI("Configuration missing; using default us"); return false; }
+    if (status != 1 || length > kMaxConfigBytes) {
+        LOGE("Configuration unreadable or oversized; using default us");
+        return false;
+    }
+    std::string content(length, '\0');
+    if (length && !Transfer(socket, content.data(), length, false)) {
+        LOGE("Configuration IPC truncated; using default us");
+        return false;
+    }
+    Config parsed = ParseConfig(content);
+    if (!parsed.valid) { LOGE("Invalid configuration; using default us"); return false; }
+    config = parsed;
+    return true;
 }
 
 bool ClearException(JNIEnv* env, const char* stage) {
@@ -82,7 +134,70 @@ bool ClearException(JNIEnv* env, const char* stage) {
     return true;
 }
 
-bool Install(JNIEnv* env, const std::string& country) {
+class LocalFrame {
+public:
+    LocalFrame(JNIEnv* env, jint capacity) : env_(env), active_(env->PushLocalFrame(capacity) >= 0) {
+        if (!active_) env_->ExceptionClear();
+    }
+    ~LocalFrame() { if (active_) env_->PopLocalFrame(nullptr); }
+    LocalFrame(const LocalFrame&) = delete;
+    LocalFrame& operator=(const LocalFrame&) = delete;
+    bool active() const { return active_; }
+private:
+    JNIEnv* env_;
+    bool active_;
+};
+
+// Replace a String-returning TelephonyManager getter with a fixed value and
+// verify the installed hook from inside the target process.
+bool HookString(JNIEnv* env, jclass telephony, jclass callback_class, jmethodID ctor,
+                jobject callback, const char* name, const char* signature,
+                const std::string& value, bool int_arg, bool required) {
+    // Keep each hook's temporaries bounded; LSPlant allocates several JNI
+    // references while building its generated hooker class.
+    LocalFrame frame(env, 64);
+    if (!frame.active()) {
+        LOGE("Cannot create JNI local frame for %s%s", name, signature);
+        return false;
+    }
+    const jmethodID id = env->GetMethodID(telephony, name, signature);
+    if (ClearException(env, name) || !id) {
+        if (required) LOGE("Missing required method %s%s", name, signature);
+        else LOGI("Skipping unavailable method %s%s", name, signature);
+        return false;
+    }
+    const jobject target = env->ToReflectedMethod(telephony, id, JNI_FALSE);
+    if (ClearException(env, "target reflection") || !target) return false;
+    const jstring code = env->NewStringUTF(value.c_str());
+    if (ClearException(env, "hook value") || !code) return false;
+    const jobject hooker = env->NewObject(callback_class, ctor, code);
+    if (ClearException(env, "hooker instance") || !hooker) return false;
+    const jobject backup = lsplant::Hook(env, target, hooker, callback);
+    if (ClearException(env, "LSPlant hook") || !backup) {
+        LOGE("Hook installation failed: %s%s", name, signature);
+        return false;
+    }
+    LOGI("Installed %s%s -> %s", name, signature, value.c_str());
+    // The replacement never reads its fields, so an uninitialized receiver is
+    // sufficient and avoids needing an Activity/Context before app startup.
+    const jobject receiver = env->AllocObject(telephony);
+    if (ClearException(env, "self-check receiver") || !receiver) return true;
+    const auto actual = static_cast<jstring>(int_arg
+        ? env->CallObjectMethod(receiver, id, 0)
+        : env->CallObjectMethod(receiver, id));
+    if (ClearException(env, "self-check invocation") || !actual) {
+        LOGE("Self-check %s%s returned no value", name, signature);
+        return true;
+    }
+    const char* actual_text = env->GetStringUTFChars(actual, nullptr);
+    if (ClearException(env, "self-check result") || !actual_text) return true;
+    if (value == actual_text) LOGI("Self-check %s%s -> %s: PASS", name, signature, actual_text);
+    else LOGE("Self-check %s%s mismatch: expected=%s actual=%s", name, signature, value.c_str(), actual_text);
+    env->ReleaseStringUTFChars(actual, actual_text);
+    return true;
+}
+
+bool Install(JNIEnv* env, const Config& config) {
     // Resolve the callback before initializing ART hooks. The embedded dex buffer
     // and module must remain loaded throughout the lifetime of the hooked process.
     const jclass cl = env->FindClass("java/lang/ClassLoader");
@@ -109,18 +224,10 @@ bool Install(JNIEnv* env, const std::string& country) {
     if (ClearException(env, "callback constructor") || !ctor) return false;
     const jmethodID callback_id = env->GetMethodID(callback_class, "replace", "([Ljava/lang/Object;)Ljava/lang/Object;");
     if (ClearException(env, "callback method") || !callback_id) return false;
-    const jstring code = env->NewStringUTF(country.c_str());
-    if (ClearException(env, "country string") || !code) return false;
-    const jobject hooker = env->NewObject(callback_class, ctor, code);
-    if (ClearException(env, "callback instance") || !hooker) return false;
-    const jclass telephony = env->FindClass("android/telephony/TelephonyManager");
-    if (ClearException(env, "TelephonyManager") || !telephony) return false;
-    const jmethodID target_id = env->GetMethodID(telephony, "getNetworkCountryIso", "()Ljava/lang/String;");
-    if (ClearException(env, "getNetworkCountryIso()") || !target_id) return false;
-    const jobject target = env->ToReflectedMethod(telephony, target_id, JNI_FALSE);
-    if (ClearException(env, "target reflection") || !target) return false;
     const jobject callback = env->ToReflectedMethod(callback_class, callback_id, JNI_FALSE);
     if (ClearException(env, "callback reflection") || !callback) return false;
+    const jclass telephony = env->FindClass("android/telephony/TelephonyManager");
+    if (ClearException(env, "TelephonyManager") || !telephony) return false;
     ArtSymbols art;
     if (!art.valid()) { LOGE("Cannot read loaded libart ELF"); return false; }
     LOGI("ART compressed symbols: %s", art.has_debug_data() ? "decoded" : "absent or unreadable");
@@ -138,29 +245,50 @@ bool Install(JNIEnv* env, const std::string& country) {
         LOGE("LSPlant initialization failed");
         return false;
     }
-    const jobject backup = lsplant::Hook(env, target, hooker, callback);
-    if (ClearException(env, "LSPlant hook") || !backup) { LOGE("Hook installation failed"); return false; }
-    // LSPlant retains the hook context; retain the loader and backup explicitly too.
     static jobject loader_ref = env->NewGlobalRef(loader);
     if (ClearException(env, "loader reference") || !loader_ref) return false;
-    static jobject backup_ref = env->NewGlobalRef(backup);
-    if (ClearException(env, "backup reference") || !backup_ref) return false;
-    LOGI("Installed getNetworkCountryIso() -> %s", country.c_str());
-    // Probe a receiver in this target process. The replacement never reads its
-    // fields, so this avoids needing an Activity/Context before app startup.
-    const jobject receiver = env->AllocObject(telephony);
-    if (ClearException(env, "self-check receiver") || !receiver) return true;
-    const auto actual = static_cast<jstring>(env->CallObjectMethod(receiver, target_id));
-    if (ClearException(env, "self-check invocation") || !actual) {
-        LOGE("Self-check returned no country");
-        return true;
+    bool installed = false;
+    installed |= HookString(env, telephony, callback_class, ctor, callback,
+                            "getNetworkCountryIso", "()Ljava/lang/String;",
+                            config.network_country, false, true);
+    // API 30+ has the slot-indexed overload; hook it too so callers that skip
+    // the no-argument method still see the configured country.
+    installed |= HookString(env, telephony, callback_class, ctor, callback,
+                            "getNetworkCountryIso", "(I)Ljava/lang/String;",
+                            config.network_country, true, false);
+    installed |= HookString(env, telephony, callback_class, ctor, callback,
+                            "getSimCountryIso", "()Ljava/lang/String;",
+                            config.sim_country, false, true);
+    if (config.spoof_carrier) {
+        const CarrierValues network_carrier = ResolveCarrier(config, config.network_country);
+        const CarrierValues sim_carrier = ResolveCarrier(config, config.sim_country);
+        if (network_carrier.available) {
+            installed |= HookString(env, telephony, callback_class, ctor, callback,
+                                    "getNetworkOperator", "()Ljava/lang/String;",
+                                    network_carrier.code, false, false);
+            installed |= HookString(env, telephony, callback_class, ctor, callback,
+                                    "getNetworkOperatorName", "()Ljava/lang/String;",
+                                    network_carrier.name, false, false);
+        } else {
+            LOGI("No carrier profile for network country %s; network operator getters untouched",
+                 config.network_country.c_str());
+        }
+        if (sim_carrier.available) {
+            installed |= HookString(env, telephony, callback_class, ctor, callback,
+                                    "getSimOperator", "()Ljava/lang/String;",
+                                    sim_carrier.code, false, false);
+            installed |= HookString(env, telephony, callback_class, ctor, callback,
+                                    "getSimOperatorName", "()Ljava/lang/String;",
+                                    sim_carrier.name, false, false);
+        } else {
+            LOGI("No carrier profile for SIM country %s; SIM operator getters untouched",
+                 config.sim_country.c_str());
+        }
+    } else {
+        LOGI("Carrier spoofing disabled");
     }
-    const char* actual_text = env->GetStringUTFChars(actual, nullptr);
-    if (ClearException(env, "self-check result") || !actual_text) return true;
-    if (country == actual_text) LOGI("Self-check getNetworkCountryIso() -> %s: PASS", actual_text);
-    else LOGE("Self-check country mismatch: expected=%s actual=%s", country.c_str(), actual_text);
-    env->ReleaseStringUTFChars(actual, actual_text);
-    return true;
+    if (!installed) LOGE("No hook was installed");
+    return installed;
 }
 
 class Module final : public zygisk::ModuleBase {
@@ -178,22 +306,20 @@ public:
         env_->ReleaseStringUTFChars(args->nice_name, process);
         if (!target_) { Unload(); return; }
         LOGI("Target process selected: pid=%d", getpid());
+        Config config = DefaultConfig();
         const int socket = api_->connectCompanion();
-        Reply reply;
         if (socket >= 0) {
-            if (Transfer(socket, &reply, sizeof(reply), false) &&
-                reply.country[0] >= 'a' && reply.country[0] <= 'z' &&
-                reply.country[1] >= 'a' && reply.country[1] <= 'z') {
-                country_.assign(reply.country, 2);
-                if (reply.status == 2) LOGE("Invalid/unreadable config; using us");
-            } else { LOGE("Config IPC failed; using us"); }
+            LoadConfig(socket, config);
             close(socket);
-        } else { LOGE("Companion unavailable; using us"); }
+        } else {
+            LOGE("Companion unavailable; using default us");
+        }
+        config_ = config;
     }
     void postAppSpecialize(const zygisk::AppSpecializeArgs*) override {
         if (!target_) return;
-        if (env_->PushLocalFrame(64) < 0) { ClearException(env_, "local frame"); return; }
-        Install(env_, country_);
+        if (env_->PushLocalFrame(256) < 0) { ClearException(env_, "local frame"); return; }
+        Install(env_, config_);
         env_->PopLocalFrame(nullptr);
         // Do not unload: LSPlant/Dobby callbacks reside in this shared library,
         // including partially initialized hooks after an initialization failure.
@@ -204,7 +330,7 @@ private:
     zygisk::Api* api_ = nullptr;
     JNIEnv* env_ = nullptr;
     bool target_ = false;
-    std::string country_ = "us";
+    Config config_ = DefaultConfig();
 };
 }
 REGISTER_ZYGISK_MODULE(Module)

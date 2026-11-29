@@ -1,2 +1,11 @@
-# Reloaded when the X process starts. Lowercase two-letter country code.
+# Reloaded when the X process starts. Lowercase two-letter country codes.
 network_country_iso: us
+# Defaults to network_country_iso when omitted.
+sim_country_iso: us
+# Rewrite MCC/MNC and operator names to match the configured countries.
+# Set false to leave the real carrier getters untouched.
+spoof_carrier: true
+# Optional explicit carrier override; mcc and mnc must be set together.
+# carrier_mcc: 310
+# carrier_mnc: 260
+# carrier_name: T-Mobile
