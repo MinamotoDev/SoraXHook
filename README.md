@@ -2,6 +2,23 @@
 
 为 X Android 客户端修改网络国家码的独立 Zygisk 模块，默认返回 `us`。
 
+## 重要提醒
+
+在安装前请开启ADB调试，并使用 `adb devices` 授予电脑权限
+如果在重启后无法跳出密码输入键盘，请执行：
+
+```powershell
+pwsh -NoProfile -File .\scripts\unlock-device.ps1
+```
+
+如果有多个设备：
+
+```powershell
+pwsh -NoProfile -File .\scripts\unlock-device.ps1 -Serial <序列号>
+```
+
+我认为大概率不是我的模块造成的，但为了保险起见，请开启ADB并授权你的电脑
+
 ## 要求
 
 - `Android 8.1 (API 27)`及以上，`ARM64` 架构。
