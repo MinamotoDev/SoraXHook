@@ -11,7 +11,7 @@
 pwsh -NoProfile -File .\scripts\unlock-device.ps1
 ```
 
-如果有多个设备：
+如果已连接多个设备：
 
 ```powershell
 pwsh -NoProfile -File .\scripts\unlock-device.ps1 -Serial <序列号>
